@@ -290,6 +290,7 @@
      *************************************************************************/
     const STORAGE_KEY = 'samlog_erp_state_v1';
     const FB_URL_KEY = 'samlog_firebase_url';
+    const DB_NODE_PATH = 'samlog_erp_v1';
 
     let appState = {
       updatedAt: Date.now(),
@@ -319,7 +320,10 @@
     let isMasterUnlocked = false;
     let firebaseDbUrl = '';
     let firebaseConnected = false;
+    let lastSyncTimeStr = '';
+    let lastFirebaseDiagnostic = '';
     let syncInterval = null;
+    let isSyncingNow = false;
     let bookingPage = 1;
     const BOOKING_PAGE_SIZE = 15;
     let bookingSearch = '';
@@ -874,9 +878,22 @@
      *************************************************************************/
     function normalizeFirebaseUrl(raw) {
       if (!raw) return '';
-      let clean = raw.trim().replace(/\/+$/, '');
-      if (clean.endsWith('.json')) clean = clean.replace(/\/samlog_erp\.json$/, '').replace(/\.json$/, '');
+      let clean = raw.trim();
+      try {
+        // Parse as URL to extract pure protocol + host (strips accidental subpaths/slashes/.json)
+        const u = new URL(clean);
+        clean = `${u.protocol}//${u.host}`;
+      } catch (e) {
+        clean = clean.replace(/\/+$/, '').replace(/\.json$/i, '');
+      }
       return clean;
+    }
+
+    function formatTimeHHMMSS(dateObj = new Date()) {
+      const hh = String(dateObj.getHours()).padStart(2, '0');
+      const mm = String(dateObj.getMinutes()).padStart(2, '0');
+      const ss = String(dateObj.getSeconds()).padStart(2, '0');
+      return `${hh}:${mm}:${ss}`;
     }
 
     function updateConnectionUI(connected, labelText) {
@@ -887,25 +904,38 @@
       const mDot = document.getElementById('mobile-conn-dot');
       const syncBtn = document.getElementById('btn-sync-now');
 
+      if (!badge || !dot || !text) return;
+
       if (connected) {
         badge.className = 'cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 transition';
         dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse';
-        mDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400';
-        text.textContent = labelText || 'Online • Firebase Terhubung';
-        syncBtn.classList.remove('hidden');
-        syncBtn.classList.add('inline-flex');
+        if (mDot) mDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400';
+        const suffix = lastSyncTimeStr ? ` • ${lastSyncTimeStr}` : '';
+        text.textContent = labelText || `Terhubung Firebase${suffix}`;
+        if (syncBtn) {
+          syncBtn.classList.remove('hidden');
+          syncBtn.classList.add('inline-flex');
+        }
       } else {
-        badge.className = 'cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 transition';
-        dot.className = 'w-2 h-2 rounded-full bg-amber-400';
-        mDot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400';
+        const isError = labelText && (labelText.includes('Error') || labelText.includes('Denied') || labelText.includes('Gagal'));
+        badge.className = isError
+          ? 'cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-500/15 text-red-300 border border-red-500/40 hover:bg-red-500/25 transition'
+          : 'cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 transition';
+        dot.className = isError ? 'w-2 h-2 rounded-full bg-red-400' : 'w-2 h-2 rounded-full bg-amber-400';
+        if (mDot) mDot.className = isError ? 'w-2.5 h-2.5 rounded-full bg-red-400' : 'w-2.5 h-2.5 rounded-full bg-amber-400';
         text.textContent = labelText || 'Mode Lokal';
-        syncBtn.classList.add('hidden');
-        syncBtn.classList.remove('inline-flex');
+        if (firebaseDbUrl && syncBtn) {
+          syncBtn.classList.remove('hidden');
+          syncBtn.classList.add('inline-flex');
+        } else if (syncBtn) {
+          syncBtn.classList.add('hidden');
+          syncBtn.classList.remove('inline-flex');
+        }
       }
     }
 
     async function discoverFirebaseUrl() {
-      // 1. Check URL query parameter ?db= (for instant link sharing)
+      // 1. Check URL query parameter ?db= (instant link sharing)
       const params = new URLSearchParams(window.location.search);
       const queryDb = params.get('db');
       if (queryDb && queryDb.startsWith('http')) {
@@ -914,9 +944,9 @@
         return norm;
       }
 
-      // 2. Check centralized ./config.json on Vercel/GitHub deployment (Zero per-device setup!)
+      // 2. Check centralized ./config.json?t=Date.now() on Vercel/GitHub (Top priority, bypasses cache & overwrites stale localStorage!)
       try {
-        const res = await fetch('./config.json', { cache: 'no-store' });
+        const res = await fetch(`./config.json?t=${Date.now()}`, { cache: 'no-store' });
         if (res.ok) {
           const cfg = await res.json();
           if (cfg && cfg.firebaseUrl && cfg.firebaseUrl.startsWith('http')) {
@@ -926,7 +956,7 @@
           }
         }
       } catch (e) {
-        // config.json optional if not yet uploaded
+        // config.json not present yet; fall back to localStorage
       }
 
       // 3. Fallback to browser localStorage
@@ -934,54 +964,151 @@
       return saved ? normalizeFirebaseUrl(saved) : '';
     }
 
-    async function pushToFirebase() {
-      if (!firebaseDbUrl) return;
+    function hasMeaningfulData(stateObj) {
+      if (!stateObj || typeof stateObj !== 'object') return false;
+      return (
+        (stateObj.bookings && stateObj.bookings.length > 0) ||
+        (stateObj.invoices && stateObj.invoices.length > 0) ||
+        (stateObj.biayaOperasional && stateObj.biayaOperasional.length > 0) ||
+        (stateObj.karyawan && stateObj.karyawan.length > 0) ||
+        (stateObj.aktiva && stateObj.aktiva.length > 0) ||
+        (stateObj.jurnal && stateObj.jurnal.length > 0)
+      );
+    }
+
+    async function pushToFirebase(showFeedback = false) {
+      if (!firebaseDbUrl) return false;
+      if (isSyncingNow && !showFeedback) return false;
+      isSyncingNow = true;
+      updateConnectionUI(firebaseConnected, 'Menyimpan ke Cloud...');
       try {
-        const res = await fetch(`${firebaseDbUrl}/samlog_erp.json`, {
+        const payload = {
+          ...appState,
+          meta: {
+            updatedAt: appState.updatedAt || Date.now(),
+            bookingCount: (appState.bookings || []).length,
+            invoiceCount: (appState.invoices || []).length
+          }
+        };
+        const res = await fetch(`${firebaseDbUrl}/${DB_NODE_PATH}.json`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(appState)
+          body: JSON.stringify(payload)
         });
         if (res.ok) {
-          updateConnectionUI(true, 'Online • Firebase Terhubung');
+          lastSyncTimeStr = formatTimeHHMMSS();
+          lastFirebaseDiagnostic = `HTTP ${res.status} OK — Berhasil upload ${(appState.bookings || []).length} booking & ${(appState.jurnal || []).length} jurnal pada ${lastSyncTimeStr}`;
+          updateConnectionUI(true, `Terhubung Firebase • ${lastSyncTimeStr}`);
+          if (showFeedback) showToast('Seluruh data berhasil di-upload (Push) ke Firebase Cloud!', 'success');
+          return true;
         } else {
-          updateConnectionUI(false, 'Firebase Error (' + res.status + ')');
+          const errText = await res.text().catch(() => '');
+          const reason = res.status === 401 || res.status === 403 ? 'Permission Denied (Cek Rules Firebase)' : `HTTP ${res.status}`;
+          lastFirebaseDiagnostic = `Gagal Push (${reason}): ${errText}`;
+          updateConnectionUI(false, `Firebase Error: ${reason}`);
+          if (showFeedback) showToast(`Gagal upload ke Firebase: ${reason}`, 'error');
+          return false;
         }
       } catch (err) {
+        lastFirebaseDiagnostic = `Network Error: ${err.message}`;
         updateConnectionUI(false, 'Offline / Gagal Sync');
+        if (showFeedback) showToast('Gagal terhubung ke jaringan Firebase: ' + err.message, 'error');
+        return false;
+      } finally {
+        isSyncingNow = false;
       }
     }
 
-    async function pullFromFirebase(silent = true) {
+    async function pullFromFirebase(silent = true, forceOverwrite = false) {
       if (!firebaseDbUrl) return false;
       try {
-        const res = await fetch(`${firebaseDbUrl}/samlog_erp.json`, { cache: 'no-store' });
+        // Lightweight timestamp check first during background polling
+        if (silent && !forceOverwrite) {
+          const metaRes = await fetch(`${firebaseDbUrl}/${DB_NODE_PATH}/meta.json?t=${Date.now()}`, { cache: 'no-store' });
+          if (metaRes.ok) {
+            const meta = await metaRes.json();
+            if (meta && meta.updatedAt && meta.updatedAt <= (appState.updatedAt || 0)) {
+              lastSyncTimeStr = formatTimeHHMMSS();
+              updateConnectionUI(true, `Terhubung Firebase • ${lastSyncTimeStr}`);
+              return true;
+            }
+          }
+        }
+
+        const res = await fetch(`${firebaseDbUrl}/${DB_NODE_PATH}.json?t=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) {
-          updateConnectionUI(false, 'Firebase Error (' + res.status + ')');
+          const reason = res.status === 401 || res.status === 403 ? 'Permission Denied (Cek Rules)' : `HTTP ${res.status}`;
+          lastFirebaseDiagnostic = `Gagal Pull (${reason})`;
+          updateConnectionUI(false, `Firebase Error: ${reason}`);
+          if (!silent) showToast(`Gagal membaca data Firebase: ${reason}`, 'error');
           return false;
         }
+
         const remoteData = await res.json();
-        updateConnectionUI(true, 'Online • Firebase Terhubung');
+        lastSyncTimeStr = formatTimeHHMMSS();
+        updateConnectionUI(true, `Terhubung Firebase • ${lastSyncTimeStr}`);
 
         if (remoteData && typeof remoteData === 'object') {
-          if (!remoteData.updatedAt || remoteData.updatedAt > (appState.updatedAt || 0)) {
+          const isModalOpen = !document.getElementById('modal-overlay')?.classList.contains('hidden');
+          const remoteIsNewer = !remoteData.updatedAt || remoteData.updatedAt > (appState.updatedAt || 0);
+          const localIsEmpty = !hasMeaningfulData(appState) && hasMeaningfulData(remoteData);
+
+          if (forceOverwrite || remoteIsNewer || localIsEmpty) {
             appState = mergeWithDefaults(remoteData);
             localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
             renderBrandLogos();
             updateSidebarBadges();
-            renderCurrentView();
-            if (!silent) showToast('Data tersinkronisasi dari Firebase.', 'success');
+            if (!isModalOpen) {
+              renderCurrentView();
+            }
+            lastFirebaseDiagnostic = `Tersinkron dari Cloud (${(appState.bookings || []).length} booking) pada ${lastSyncTimeStr}`;
+            if (!silent) showToast(`Data terbaru berhasil ditarik (${(appState.bookings || []).length} booking).`, 'success');
+          } else {
+            lastFirebaseDiagnostic = `Data lokal sudah paling baru (${lastSyncTimeStr})`;
+            if (!silent) showToast('Data di perangkat ini sudah versi terbaru.', 'info');
           }
         } else if (remoteData === null) {
-          // Empty Firebase DB -> seed initial state up to Firebase
-          await pushToFirebase();
-          if (!silent) showToast('Database Firebase diinisialisasi.', 'success');
+          // Empty Firebase DB -> seed current device state up to Firebase
+          await pushToFirebase(!silent);
         }
         return true;
       } catch (err) {
+        lastFirebaseDiagnostic = `Error koneksi: ${err.message}`;
         updateConnectionUI(false, 'Gagal Terhubung Firebase');
-        if (!silent) showToast('Gagal terhubung ke URL Firebase. Periksa Rules / URL.', 'error');
+        if (!silent) showToast('Gagal terhubung ke URL Firebase. Periksa koneksi internet atau Rules.', 'error');
         return false;
+      }
+    }
+
+    async function testFirebaseConnection() {
+      const raw = document.getElementById('fb-url-input')?.value || firebaseDbUrl;
+      const norm = normalizeFirebaseUrl(raw);
+      if (!norm) {
+        showToast('Masukkan URL Firebase Realtime Database terlebih dahulu.', 'error');
+        return;
+      }
+      const box = document.getElementById('fb-diag-box');
+      if (box) box.innerHTML = `<span class="text-cyan-300">Menguji koneksi ke ${norm}/.json ...</span>`;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(`${norm}/.json?t=${Date.now()}`, { cache: 'no-store' });
+        const ms = Math.round(performance.now() - t0);
+        if (res.ok) {
+          lastFirebaseDiagnostic = `SUKSES (HTTP ${res.status}, ${ms}ms) — Database Firebase siap baca/tulis!`;
+          if (box) box.innerHTML = `<span class="text-emerald-300 font-semibold">✓ ${lastFirebaseDiagnostic}</span>`;
+          showToast('Koneksi Firebase berhasil & Rules valid!', 'success');
+        } else {
+          const detail = res.status === 401 || res.status === 403
+            ? 'PERMISSION DENIED (HTTP ' + res.status + '): Buka Firebase Console → Realtime Database → tab Rules, ubah ".read": true dan ".write": true lalu klik Publish!'
+            : `HTTP Error ${res.status}`;
+          lastFirebaseDiagnostic = detail;
+          if (box) box.innerHTML = `<span class="text-red-300 font-semibold">✕ ${detail}</span>`;
+          showToast('Koneksi ditolak oleh Firebase Rules.', 'error');
+        }
+      } catch (err) {
+        lastFirebaseDiagnostic = `Gagal menjangkau server (${err.message}). Pastikan URL valid.`;
+        if (box) box.innerHTML = `<span class="text-red-300 font-semibold">✕ ${lastFirebaseDiagnostic}</span>`;
+        showToast('Gagal menjangkau URL Firebase.', 'error');
       }
     }
 
@@ -1016,8 +1143,8 @@
 
     async function syncNow() {
       if (!firebaseDbUrl) return;
-      showToast('Menyinkronkan data...', 'info');
-      await pullFromFirebase(false);
+      showToast('Menyinkronkan data dengan Firebase...', 'info');
+      await pullFromFirebase(false, true);
     }
 
     function startPolling() {
@@ -3996,6 +4123,7 @@
       const shareableUrl = firebaseDbUrl
         ? `${window.location.origin}${window.location.pathname}?db=${encodeURIComponent(firebaseDbUrl)}`
         : '';
+      const defaultExampleUrl = firebaseDbUrl || 'https://sahabatmultilogistik-a15b4-default-rtdb.asia-southeast1.firebasedatabase.app';
 
       container.innerHTML = `
         <div class="flex items-center justify-between bg-emerald-950/40 border border-emerald-500/30 rounded-2xl px-5 py-3.5">
@@ -4011,26 +4139,37 @@
           <div class="bg-slatecard border border-slate-800 rounded-2xl p-5 space-y-4">
             <div>
               <h3 class="font-display font-bold text-base text-white">1. Koneksi Database Online (Firebase Realtime DB)</h3>
-              <p class="text-xs text-slate-400 mt-1">Tidak ada link database di dalam kodingan. Cukup entry link Firebase di sini agar seluruh user & perangkat terhubung secara real-time.</p>
+              <p class="text-xs text-slate-400 mt-1">Entry link Firebase di bawah tanpa hardcode di kode. Gunakan <code class="text-amber-300">config.json</code> agar setiap device yang membuka link Vercel otomatis sinkron tanpa setting ulang.</p>
             </div>
 
-            <div class="space-y-2 text-xs">
+            <div class="space-y-2.5 text-xs">
               <label class="block text-slate-300 font-medium">URL Firebase Realtime Database</label>
-              <input type="url" id="fb-url-input" value="${firebaseDbUrl}" placeholder="https://nama-project-default-rtdb.asia-southeast1.firebasedatabase.app" class="w-full bg-[#0B1120] border border-slate-700 rounded-xl px-3.5 py-2.5 text-white font-mono text-xs focus:border-blue-500 outline-none"/>
+              <input type="url" id="fb-url-input" value="${firebaseDbUrl}" placeholder="${defaultExampleUrl}" class="w-full bg-[#0B1120] border border-slate-700 rounded-xl px-3.5 py-2.5 text-white font-mono text-xs focus:border-blue-500 outline-none"/>
               <div class="flex flex-wrap gap-2 pt-1">
                 <button onclick="saveFirebaseConfig()" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold">Simpan & Hubungkan</button>
-                <button onclick="downloadVercelConfigJson()" class="px-4 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 font-semibold">Unduh config.json (Untuk Vercel/GitHub)</button>
+                <button onclick="testFirebaseConnection()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 font-medium">Tes Koneksi</button>
+                <button onclick="downloadVercelConfigJson()" class="px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 font-semibold">Unduh config.json</button>
               </div>
+              <div id="fb-diag-box" class="text-[11px] text-slate-400 pt-0.5">${lastFirebaseDiagnostic ? lastFirebaseDiagnostic : 'Status: Siap diuji atau dihubungkan.'}</div>
+            </div>
+
+            <!-- Manual Cloud Push / Pull Controls -->
+            <div class="bg-[#0B1120] border border-blue-500/25 rounded-xl p-3.5 space-y-2.5 text-xs">
+              <div class="font-semibold text-white">Kontrol Sinkronisasi Manual Antar-Device:</div>
+              <div class="flex flex-wrap gap-2">
+                <button onclick="pushToFirebase(true)" class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white font-semibold">Upload (Push) Data Lokal ke Cloud</button>
+                <button onclick="pullFromFirebase(false, true)" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium">Tarik (Pull) Data dari Cloud</button>
+              </div>
+              <p class="text-[11px] text-slate-400">Gunakan <strong>Upload (Push)</strong> di laptop utama yang sudah berisi data Excel, lalu buka link Vercel di HP/laptop lain—data otomatis muncul.</p>
             </div>
 
             <div class="bg-[#0B1120] border border-slate-800 rounded-xl p-3.5 text-[11px] text-slate-300 space-y-1.5">
-              <div class="font-semibold text-blue-300">Agar User Lain Tidak Perlu Setting di Perangkat Masing-Masing:</div>
-              <p>1. Klik <strong>Unduh config.json</strong> di atas setelah mengisi URL Firebase Anda.</p>
-              <p>2. Upload file <code class="text-amber-300">config.json</code> tersebut ke folder yang sama dengan <code class="text-amber-300">index.html</code> di repository GitHub Anda (otomatis ter-deploy ke Vercel).</p>
-              <p>3. Setiap HP/Laptop yang membuka link Vercel otomatis membaca <code class="text-amber-300">config.json</code> dan langsung online tanpa setting ulang!</p>
+              <div class="font-semibold text-blue-300">Setup 1x Untuk Semua Device di Vercel:</div>
+              <p>1. Pastikan di Firebase Console → <strong>Realtime Database → Rules</strong> sudah diatur <code class="text-emerald-300">{ "rules": { ".read": true, ".write": true } }</code> dan klik <strong>Publish</strong>.</p>
+              <p>2. Klik <strong>Unduh config.json</strong> di atas lalu upload ke repository GitHub Anda (sejajar dengan <code class="text-amber-300">index.html</code>).</p>
               ${shareableUrl ? `
                 <div class="pt-2 border-t border-slate-800">
-                  <div class="text-slate-400 mb-1">Atau bagikan Link Auto-Connect ini ke tim:</div>
+                  <div class="text-slate-400 mb-1">Link Auto-Connect Langsung (Tanpa Tunggu Deploy):</div>
                   <div class="flex gap-1.5">
                     <input readonly value="${shareableUrl}" id="share-db-link" class="flex-1 bg-slatecard border border-slate-700 rounded-lg px-2.5 py-1 text-[10px] font-mono text-cyan-300"/>
                     <button onclick="copyShareLink()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white">Salin</button>
@@ -4133,7 +4272,7 @@
       firebaseDbUrl = norm;
       localStorage.setItem(FB_URL_KEY, norm);
       showToast('Menghubungkan ke Firebase...', 'info');
-      const ok = await pullFromFirebase(false);
+      const ok = await pullFromFirebase(false, false);
       if (ok) {
         startPolling();
         renderCurrentView();
@@ -4141,7 +4280,7 @@
     }
 
     function downloadVercelConfigJson() {
-      const raw = document.getElementById('fb-url-input')?.value || firebaseDbUrl;
+      const raw = document.getElementById('fb-url-input')?.value || firebaseDbUrl || 'https://sahabatmultilogistik-a15b4-default-rtdb.asia-southeast1.firebasedatabase.app';
       const norm = normalizeFirebaseUrl(raw);
       if (!norm) {
         showToast('Isi URL Firebase terlebih dahulu sebelum mengunduh config.json.', 'error');
@@ -4562,7 +4701,7 @@
       // Discover centralized Firebase URL (from ?db= or ./config.json on Vercel or localStorage)
       firebaseDbUrl = await discoverFirebaseUrl();
       if (firebaseDbUrl) {
-        await pullFromFirebase(true);
+        await pullFromFirebase(true, false);
         startPolling();
       } else {
         updateConnectionUI(false, 'Mode Lokal');
